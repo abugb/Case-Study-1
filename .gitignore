@@ -4,3 +4,5 @@ agent_handoff.md
 .vscode
 __pycache__/
 .pytest_cache/
+AGENTS.md
+CSDS 553 Case Study 4.pdf
