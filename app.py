@@ -1,3 +1,5 @@
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -18,6 +20,26 @@ MAX_NEW_TOKENS = 64
 CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 
 
+def _parse_service_account_info(sa_json):
+    raw = sa_json.strip()
+    if not raw.startswith("{"):
+        try:
+            raw = base64.b64decode("".join(raw.split()), validate=True).decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError) as exc:
+            raise RuntimeError(
+                "GOOGLE_SERVICE_ACCOUNT_JSON must be valid JSON or base64-encoded JSON."
+            ) from exc
+    try:
+        info = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            "GOOGLE_SERVICE_ACCOUNT_JSON must be valid JSON or base64-encoded JSON."
+        ) from exc
+    if not isinstance(info, dict):
+        raise RuntimeError("GOOGLE_SERVICE_ACCOUNT_JSON must be a JSON object.")
+    return info
+
+
 def require_vertex_config():
     project = os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
     location = os.environ.get("GOOGLE_CLOUD_LOCATION", DEFAULT_VERTEX_LOCATION).strip() or DEFAULT_VERTEX_LOCATION
@@ -25,12 +47,7 @@ def require_vertex_config():
 
     credentials = None
     if sa_json:
-        try:
-            info = json.loads(sa_json)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError("GOOGLE_SERVICE_ACCOUNT_JSON must be valid JSON.") from exc
-        if not isinstance(info, dict):
-            raise RuntimeError("GOOGLE_SERVICE_ACCOUNT_JSON must be a JSON object.")
+        info = _parse_service_account_info(sa_json)
         credentials = service_account.Credentials.from_service_account_info(
             info,
             scopes=[CLOUD_PLATFORM_SCOPE],

@@ -1,3 +1,4 @@
+import base64
 from io import BytesIO
 import json
 import os
@@ -63,9 +64,13 @@ def test_missing_project_fails_before_inference(app, monkeypatch, drawing):
         app.process_drawing(drawing)
 
 
-def test_service_account_json_provides_credentials_and_project(app, monkeypatch):
+@pytest.mark.parametrize("encode_b64", [False, True])
+def test_service_account_json_provides_credentials_and_project(app, monkeypatch, encode_b64):
     monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
-    monkeypatch.setenv("GOOGLE_SERVICE_ACCOUNT_JSON", json.dumps({"project_id": "sa-project", "type": "service_account"}))
+    payload = json.dumps({"project_id": "sa-project", "type": "service_account"})
+    if encode_b64:
+        payload = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+    monkeypatch.setenv("GOOGLE_SERVICE_ACCOUNT_JSON", payload)
     fake_creds = object()
     from_info = Mock(return_value=fake_creds)
     monkeypatch.setattr(app.service_account.Credentials, "from_service_account_info", from_info)
