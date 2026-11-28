@@ -1,5 +1,5 @@
-import base64
 import hashlib
+import json
 import os
 import time
 from io import BytesIO
@@ -8,22 +8,50 @@ from PIL import Image
 from dotenv import load_dotenv
 
 import gradio as gr
-from huggingface_hub import InferenceClient
+from google import genai
+from google.genai import types
+from google.oauth2 import service_account
 
-REMOTE_MODEL = "Qwen/Qwen3-VL-235B-A22B-Instruct"
+VERTEX_MODEL = os.environ.get("VERTEX_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+DEFAULT_VERTEX_LOCATION = "global"
 MAX_NEW_TOKENS = 64
-REMOTE_TIMEOUT_SECONDS = 5
+CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 
 
-def require_hf_token():
-    token = os.environ.get("HF_TOKEN", "").strip()
-    if not token:
-        raise RuntimeError("HF_TOKEN is required. Set it before starting the app.")
-    return token
+def require_vertex_config():
+    project = os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
+    location = os.environ.get("GOOGLE_CLOUD_LOCATION", DEFAULT_VERTEX_LOCATION).strip() or DEFAULT_VERTEX_LOCATION
+    sa_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+
+    credentials = None
+    if sa_json:
+        try:
+            info = json.loads(sa_json)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("GOOGLE_SERVICE_ACCOUNT_JSON must be valid JSON.") from exc
+        if not isinstance(info, dict):
+            raise RuntimeError("GOOGLE_SERVICE_ACCOUNT_JSON must be a JSON object.")
+        credentials = service_account.Credentials.from_service_account_info(
+            info,
+            scopes=[CLOUD_PLATFORM_SCOPE],
+        )
+        if not project:
+            project = str(info.get("project_id", "")).strip()
+
+    if not project:
+        raise RuntimeError(
+            "GOOGLE_CLOUD_PROJECT is required (or provide a service account JSON with project_id)."
+        )
+
+    return {
+        "project": project,
+        "location": location,
+        "credentials": credentials,
+    }
 
 
 load_dotenv(Path(__file__).resolve().with_name(".env"), override=False)
-require_hf_token()
+require_vertex_config()
 
 
 def format_metrics_markdown(latency_ms, in_tokens=None, out_tokens=None):
@@ -52,28 +80,38 @@ def get_drawing_hash(sketch):
     return hashlib.md5(img.tobytes()).hexdigest()
 
 
-def image_to_data_url(image):
+def image_to_png_bytes(image):
     buffered = BytesIO()
     image.save(buffered, format="PNG")
-    b64 = base64.b64encode(buffered.getvalue()).decode("utf-8")
-    return f"data:image/png;base64,{b64}"
+    return buffered.getvalue()
 
 
 def is_error_response(response):
     return response == "Sketchpad is empty" or response.startswith("⚠️")
 
 
-def append_incorrect_guesses(messages, base_prompt, incorrect_guesses):
+def append_incorrect_guesses(contents, base_prompt, incorrect_guesses):
     for idx, prev_guess in enumerate(incorrect_guesses):
-        messages.append({"role": "assistant", "content": prev_guess})
+        contents.append(
+            types.Content(
+                role="model",
+                parts=[types.Part.from_text(text=prev_guess)],
+            )
+        )
         previous_list = ", ".join(f'"{g}"' for g in incorrect_guesses[: idx + 1])
-        messages.append({
-            "role": "user",
-            "content": (
-                f"{base_prompt} The following answers are incorrect: {previous_list}. "
-                "Do not guess close variations of them unless all other possibilities have been exhausted."
-            ),
-        })
+        contents.append(
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part.from_text(
+                        text=(
+                            f"{base_prompt} The following answers are incorrect: {previous_list}. "
+                            "Do not guess close variations of them unless all other possibilities have been exhausted."
+                        )
+                    )
+                ],
+            )
+        )
 
 
 def _drawing_info(sketch, last_hash):
@@ -93,7 +131,7 @@ def process_drawing(
     incorrect_guesses=None,
     return_metrics=False,
 ):
-    token = require_hf_token()
+    config = require_vertex_config()
     base_prompt = (
         "Identify the subject the user intended to draw. "
         "Reply with only your guess as the subject's name. "
@@ -104,47 +142,54 @@ def process_drawing(
         return ("Sketchpad is empty", "") if return_metrics else "Sketchpad is empty"
     incorrect_guesses = incorrect_guesses or []
 
-    data_url = image_to_data_url(img)
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": base_prompt},
-                {"type": "image_url", "image_url": {"url": data_url}},
+    png_bytes = image_to_png_bytes(img)
+    contents = [
+        types.Content(
+            role="user",
+            parts=[
+                types.Part.from_text(text=base_prompt),
+                types.Part.from_bytes(data=png_bytes, mime_type="image/png"),
             ],
-        }
+        )
     ]
-    append_incorrect_guesses(messages, base_prompt, incorrect_guesses)
+    append_incorrect_guesses(contents, base_prompt, incorrect_guesses)
     try:
-        client = InferenceClient(token=token, model=REMOTE_MODEL, timeout=REMOTE_TIMEOUT_SECONDS)
+        client = genai.Client(
+            vertexai=True,
+            project=config["project"],
+            location=config["location"],
+            credentials=config["credentials"],
+        )
         t0 = time.perf_counter()
-        response = client.chat.completions.create(
-            model=REMOTE_MODEL,
-            messages=messages,
-            max_tokens=MAX_NEW_TOKENS,
+        response = client.models.generate_content(
+            model=VERTEX_MODEL,
+            contents=contents,
+            config=types.GenerateContentConfig(max_output_tokens=MAX_NEW_TOKENS),
         )
         latency_ms = (time.perf_counter() - t0) * 1000
-        content = response.choices[0].message.content
+        content = getattr(response, "text", None)
         if not content or not content.strip():
-            err = "⚠️ Remote model returned an empty response."
-            return (err, f"**Model:** Remote (`{REMOTE_MODEL}`)") if return_metrics else err
+            err = "⚠️ Vertex AI returned an empty response."
+            return (err, f"**Model:** Vertex AI (`{VERTEX_MODEL}`)") if return_metrics else err
         guess = content.strip()
-        usage = response.usage
+        usage = getattr(response, "usage_metadata", None)
         metrics_md = format_metrics_markdown(
             latency_ms,
-            usage.prompt_tokens if usage is not None else None,
-            usage.completion_tokens if usage is not None else None,
+            getattr(usage, "prompt_token_count", None) if usage is not None else None,
+            getattr(usage, "candidates_token_count", None) if usage is not None else None,
         )
-        metrics_md = f"**Model:** Remote (`{REMOTE_MODEL}`)\n\n{metrics_md}"
+        metrics_md = f"**Model:** Vertex AI (`{VERTEX_MODEL}`)\n\n{metrics_md}"
         return (guess, metrics_md) if return_metrics else guess
     except Exception as exc:
-        status = getattr(getattr(exc, "response", None), "status_code", None)
+        code = getattr(exc, "code", None)
+        if not isinstance(code, int):
+            code = getattr(getattr(exc, "response", None), "status_code", None)
         err = (
-            f"⚠️ Remote API HTTP {status}."
-            if isinstance(status, int)
-            else "⚠️ Remote API unavailable or timed out."
+            f"⚠️ Vertex AI HTTP {code}."
+            if isinstance(code, int)
+            else f"⚠️ Vertex AI unavailable: {type(exc).__name__}."
         )
-        return (err, f"**Model:** Remote (`{REMOTE_MODEL}`)") if return_metrics else err
+        return (err, f"**Model:** Vertex AI (`{VERTEX_MODEL}`)") if return_metrics else err
 
 
 def format_history_markdown(history, correct=False):

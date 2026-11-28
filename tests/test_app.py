@@ -1,5 +1,5 @@
-import base64
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -11,9 +11,10 @@ from PIL import Image
 import pytest
 
 
-def test_startup_requires_hf_token(tmp_path):
+def test_startup_requires_google_cloud_project(tmp_path):
     env = os.environ.copy()
-    env.pop("HF_TOKEN", None)
+    env.pop("GOOGLE_CLOUD_PROJECT", None)
+    env.pop("GOOGLE_SERVICE_ACCOUNT_JSON", None)
     app_path = tmp_path / "app.py"
     app_path.write_text((Path(__file__).resolve().parents[1] / "app.py").read_text(encoding="utf-8"), encoding="utf-8")
     code = """
@@ -26,42 +27,60 @@ runpy.run_path(sys.argv[1], run_name='__main__')
         env=env, capture_output=True, text=True, timeout=30,
     )
     assert result.returncode != 0
-    assert "HF_TOKEN is required" in result.stderr
+    assert "GOOGLE_CLOUD_PROJECT is required" in result.stderr
 
 
-@pytest.mark.parametrize("environment_token", [None, "environment-test-token"])
-def test_startup_loads_adjacent_dotenv_from_another_directory(tmp_path, environment_token):
+@pytest.mark.parametrize("environment_project", [None, "env-project"])
+def test_startup_loads_adjacent_dotenv_from_another_directory(tmp_path, environment_project):
     app_dir = tmp_path / "product"
     app_dir.mkdir()
     app_path = app_dir / "app.py"
     app_path.write_text((Path(__file__).resolve().parents[1] / "app.py").read_text(encoding="utf-8"), encoding="utf-8")
-    (app_dir / ".env").write_text("HF_TOKEN=file-test-token\n", encoding="utf-8")
+    (app_dir / ".env").write_text("GOOGLE_CLOUD_PROJECT=file-project\n", encoding="utf-8")
     env = os.environ.copy()
-    env.pop("HF_TOKEN", None)
+    env.pop("GOOGLE_CLOUD_PROJECT", None)
+    env.pop("GOOGLE_SERVICE_ACCOUNT_JSON", None)
     env.pop("PYTHON_DOTENV_DISABLED", None)
-    if environment_token is not None:
-        env["HF_TOKEN"] = environment_token
+    if environment_project is not None:
+        env["GOOGLE_CLOUD_PROJECT"] = environment_project
     code = """
 import runpy
 import sys
 app = runpy.run_path(sys.argv[1], run_name='dotenv_test')
-assert app['require_hf_token']() == sys.argv[2]
+assert app['require_vertex_config']()['project'] == sys.argv[2]
 """
     result = subprocess.run(
-        [sys.executable, "-c", code, str(app_path), environment_token or "file-test-token"],
+        [sys.executable, "-c", code, str(app_path), environment_project or "file-project"],
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("token", [None, "", "   "])
-def test_missing_hf_token_fails_before_inference(app, monkeypatch, drawing, token):
-    if token is None:
-        monkeypatch.delenv("HF_TOKEN")
-    else:
-        monkeypatch.setenv("HF_TOKEN", token)
-    with pytest.raises(RuntimeError, match="HF_TOKEN is required"):
+def test_missing_project_fails_before_inference(app, monkeypatch, drawing):
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("GOOGLE_SERVICE_ACCOUNT_JSON", raising=False)
+    with pytest.raises(RuntimeError, match="GOOGLE_CLOUD_PROJECT is required"):
         app.process_drawing(drawing)
+
+
+def test_service_account_json_provides_credentials_and_project(app, monkeypatch):
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.setenv("GOOGLE_SERVICE_ACCOUNT_JSON", json.dumps({"project_id": "sa-project", "type": "service_account"}))
+    fake_creds = object()
+    from_info = Mock(return_value=fake_creds)
+    monkeypatch.setattr(app.service_account.Credentials, "from_service_account_info", from_info)
+
+    config = app.require_vertex_config()
+    assert config["project"] == "sa-project"
+    assert config["location"] == "global"
+    assert config["credentials"] is fake_creds
+    from_info.assert_called_once()
+
+
+def test_invalid_service_account_json_raises(app, monkeypatch):
+    monkeypatch.setenv("GOOGLE_SERVICE_ACCOUNT_JSON", "{not-json")
+    with pytest.raises(RuntimeError, match="valid JSON"):
+        app.require_vertex_config()
 
 
 def test_transparent_sketch_is_composited_onto_white(app):
@@ -74,60 +93,69 @@ def test_transparent_sketch_is_composited_onto_white(app):
 
 
 @pytest.mark.parametrize("sketch", [None, {}, {"composite": None}])
-def test_empty_sketch_does_not_run_inference(app, remote_client, sketch):
+def test_empty_sketch_does_not_run_inference(app, vertex_client, sketch):
+    client, _ = vertex_client
     assert app.process_drawing(sketch) == "Sketchpad is empty"
-    remote_client.chat.completions.create.assert_not_called()
+    client.models.generate_content.assert_not_called()
 
 
 @pytest.mark.parametrize("with_metrics", [False, True])
-def test_remote_request_includes_png_history_and_token_limit(app, remote_client, drawing, with_metrics):
-    remote_client.chat.completions.create.return_value = SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content=" A Tiger "))],
-        usage=SimpleNamespace(prompt_tokens=150, completion_tokens=5),
+def test_vertex_request_includes_png_history_and_token_limit(app, vertex_client, drawing, with_metrics):
+    client, factory = vertex_client
+    client.models.generate_content.return_value = SimpleNamespace(
+        text=" A Tiger ",
+        usage_metadata=SimpleNamespace(prompt_token_count=150, candidates_token_count=5),
     )
     result = app.process_drawing(drawing, incorrect_guesses=["A Cat"], return_metrics=with_metrics)
     if with_metrics:
         guess, metrics = result
-        assert app.REMOTE_MODEL in metrics
+        assert app.VERTEX_MODEL in metrics
         assert "150 in / 5 out" in metrics
     else:
         guess = result
     assert guess == "A Tiger"
-    request = remote_client.chat.completions.create.call_args.kwargs
-    assert request["max_tokens"] == app.MAX_NEW_TOKENS == 64
-    assert request["model"] == app.REMOTE_MODEL
-    messages = request["messages"]
-    data_url = messages[0]["content"][1]["image_url"]["url"]
-    prefix, encoded = data_url.split(",", 1)
-    assert prefix == "data:image/png;base64"
-    with Image.open(BytesIO(base64.b64decode(encoded))) as decoded:
+    assert factory.call_args.kwargs == {
+        "vertexai": True,
+        "project": "unit-test-project",
+        "location": "global",
+        "credentials": None,
+    }
+    request = client.models.generate_content.call_args.kwargs
+    assert request["model"] == app.VERTEX_MODEL
+    assert request["config"].max_output_tokens == app.MAX_NEW_TOKENS == 64
+    contents = request["contents"]
+    assert len(contents) == 3
+    image_part = contents[0].parts[1]
+    assert image_part.inline_data.mime_type == "image/png"
+    with Image.open(BytesIO(image_part.inline_data.data)) as decoded:
         assert decoded.size == drawing.size
         assert decoded.tobytes() == drawing.tobytes()
-    assert messages[1] == {"role": "assistant", "content": "A Cat"}
-    assert '"A Cat"' in messages[2]["content"]
+    assert contents[1].role == "model"
+    assert contents[1].parts[0].text == "A Cat"
+    assert contents[2].role == "user"
+    assert '"A Cat"' in contents[2].parts[0].text
 
 
-@pytest.mark.parametrize("status_code,expected", [(402, "HTTP 402"), (503, "HTTP 503")])
-def test_remote_http_error_returns_friendly_message(app, remote_client, drawing, status_code, expected):
+@pytest.mark.parametrize("status_code,expected", [(403, "HTTP 403"), (429, "HTTP 429")])
+def test_vertex_http_error_returns_friendly_message(app, vertex_client, drawing, status_code, expected):
+    client, _ = vertex_client
     error = RuntimeError("API error")
-    error.response = SimpleNamespace(status_code=status_code)
-    remote_client.chat.completions.create.side_effect = error
+    error.code = status_code
+    client.models.generate_content.side_effect = error
     guess, metrics = app.process_drawing(drawing, return_metrics=True)
     assert guess.startswith("⚠️")
     assert expected in guess
-    assert app.REMOTE_MODEL in metrics
+    assert app.VERTEX_MODEL in metrics
 
 
-def test_remote_timeout_or_empty_returns_friendly_message(app, remote_client, drawing):
-    remote_client.chat.completions.create.side_effect = TimeoutError("timed out")
-    assert app.process_drawing(drawing) == "⚠️ Remote API unavailable or timed out."
+def test_vertex_timeout_or_empty_returns_friendly_message(app, vertex_client, drawing):
+    client, _ = vertex_client
+    client.models.generate_content.side_effect = TimeoutError("timed out")
+    assert app.process_drawing(drawing) == "⚠️ Vertex AI unavailable: TimeoutError."
 
-    remote_client.chat.completions.create.side_effect = None
-    remote_client.chat.completions.create.return_value = SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content="   "))],
-        usage=None,
-    )
-    assert app.process_drawing(drawing) == "⚠️ Remote model returned an empty response."
+    client.models.generate_content.side_effect = None
+    client.models.generate_content.return_value = SimpleNamespace(text="   ", usage_metadata=None)
+    assert app.process_drawing(drawing) == "⚠️ Vertex AI returned an empty response."
 
 
 @pytest.mark.parametrize("handler", ["make_initial_guess", "handle_incorrect"])
@@ -160,7 +188,7 @@ def test_guess_again_uses_cached_drawing(app, monkeypatch, drawing):
 
 
 def test_failed_retry_preserves_history(app, monkeypatch, drawing):
-    monkeypatch.setattr(app, "process_drawing", Mock(return_value=("⚠️ Remote API unavailable or timed out.", "")))
+    monkeypatch.setattr(app, "process_drawing", Mock(return_value=("⚠️ Vertex AI unavailable: TimeoutError.", "")))
     result = app.handle_incorrect(drawing, ["A Cat"], app.get_drawing_hash(drawing), drawing)
     assert result[2]["visible"]
     assert result[3] == ["A Cat"]

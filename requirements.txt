@@ -1,5 +1,6 @@
 numpy
-huggingface_hub
+google-genai>=3.5.0
+google-auth
 gradio>=6.26,<7
 Pillow
 python-dotenv
