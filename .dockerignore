@@ -1,0 +1,16 @@
+.git
+.github
+.env
+.env.*
+!.env.example
+venv/
+.venv/
+__pycache__/
+.pytest_cache/
+tests/
+*.pyc
+*.log
+tmp/
+.cache/
+AGENTS.md
+CSDS 553 Case Study 4.pdf

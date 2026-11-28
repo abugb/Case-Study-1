@@ -1,8 +1,16 @@
 .env
+.env.*
+!.env.example
 .geminiignore
 agent_handoff.md
 .vscode
 __pycache__/
 .pytest_cache/
+venv/
+.venv/
+tmp/
+*.log
+*.pem
+*.key
 AGENTS.md
 CSDS 553 Case Study 4.pdf

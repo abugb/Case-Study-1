@@ -1,9 +1,29 @@
-import sys
-from unittest.mock import MagicMock
+import pytest
+from PIL import Image
+from unittest.mock import Mock
 
-if "transformers" in sys.modules:
-    sys.modules["transformers"].pipeline = MagicMock(return_value=None)
-else:
-    mock_tf = MagicMock()
-    mock_tf.pipeline = MagicMock(return_value=None)
-    sys.modules["transformers"] = mock_tf
+
+@pytest.fixture(scope="session")
+def app_module():
+    with pytest.MonkeyPatch.context() as setup:
+        setup.setenv("HF_TOKEN", "unit-test-token")
+        import app
+    return app
+
+
+@pytest.fixture
+def app(app_module, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "unit-test-token")
+    return app_module
+
+
+@pytest.fixture
+def drawing():
+    return Image.new("RGB", (8, 8), "white")
+
+
+@pytest.fixture
+def remote_client(app, monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(app, "InferenceClient", Mock(return_value=client))
+    return client

@@ -1,7 +1,5 @@
 numpy
-torch
-torchvision
-transformers
 huggingface_hub
-qwen-vl-utils
-accelerate
+gradio>=6.26,<7
+Pillow
+python-dotenv
