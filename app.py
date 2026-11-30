@@ -384,6 +384,4 @@ with gr.Blocks(title="VLM Guess the Drawing") as demo:
 
 
 if __name__ == "__main__":
-    server_name = os.environ.get("GRADIO_SERVER_NAME", "0.0.0.0")
-    server_port = int(os.environ.get("PORT") or os.environ.get("GRADIO_SERVER_PORT") or "7860")
-    demo.launch(server_name=server_name, server_port=server_port)
+    demo.launch(server_port=int(os.environ.get("PORT") or os.environ.get("GRADIO_SERVER_PORT") or "7860"))
